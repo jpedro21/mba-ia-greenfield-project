@@ -23,9 +23,32 @@ export function createTestDataSource(
   });
 }
 
+/**
+ * Tables this suite's fixtures touch, in deletion order. `videos` and the
+ * upload tables reference `channels`, so they must be emptied first — a leftover
+ * video row otherwise makes every later suite's `DELETE FROM "channels"` fail
+ * its foreign key.
+ */
+const MANAGED_TABLES = [
+  'upload_parts',
+  'upload_sessions',
+  'videos',
+  'refresh_tokens',
+  'verification_tokens',
+  'channels',
+  'users',
+];
+
 export async function cleanAllTables(dataSource: DataSource): Promise<void> {
-  await dataSource.query('DELETE FROM "refresh_tokens"');
-  await dataSource.query('DELETE FROM "verification_tokens"');
-  await dataSource.query('DELETE FROM "channels"');
-  await dataSource.query('DELETE FROM "users"');
+  const existing = await dataSource.query<{ table_name: string }[]>(
+    `SELECT table_name FROM information_schema.tables
+     WHERE table_schema = 'public'`,
+  );
+  const present = new Set(existing.map((row) => row.table_name));
+
+  for (const table of MANAGED_TABLES) {
+    if (!present.has(table)) continue;
+
+    await dataSource.query(`DELETE FROM "${table}"`);
+  }
 }

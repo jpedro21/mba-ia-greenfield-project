@@ -1,9 +1,17 @@
-FROM node:25.6.0-slim
+FROM node:25.6.0-slim AS base
 
-RUN apt update && apt install -y procps curl
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends procps curl ca-certificates ffmpeg \
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /home/node/app
 
 USER node
 
-CMD [ "tail", "-f", "/dev/null" ] 
+CMD [ "tail", "-f", "/dev/null" ]
+
+FROM base AS api
+
+FROM base AS worker
+
+CMD [ "npm", "run", "start:worker:dev" ]

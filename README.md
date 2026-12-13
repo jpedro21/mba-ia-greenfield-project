@@ -42,26 +42,34 @@ Contém os fundamentos visuais do StreamTube — tokens (cores, tipografia, espa
 O projeto é um monorepo baseado em containers Docker. Cada subprojeto sobe sua própria stack via `docker compose`.
 
 - **Frontend** (Next.js 16, App Router + React Server Components) — interface da plataforma. Segue o **modelo BFF**: o navegador nunca chama a API NestJS diretamente; todo tráfego passa por Route Handlers same-origin em `app/api/**`, que fazem proxy server-side para a API.
-- **API** (NestJS 11) — regras de negócio, autenticação (JWT + refresh token rotation), envio de e-mails e acesso ao banco.
-- **Database** (PostgreSQL 17) — usuários, canais e tokens de autenticação.
+- **API** (NestJS 11) — regras de negócio, autenticação (JWT + refresh token rotation), upload de vídeos, envio de e-mails e acesso ao banco.
+- **Database** (PostgreSQL 17) — usuários, canais, vídeos e tokens de autenticação.
 - **Email Service** (Mailpit) — captura os e-mails transacionais (confirmação de conta e recuperação de senha) em uma UI local.
-- **Video Worker** (FFmpeg) — processamento de vídeos *(planejado — Fase 03)*.
-- **Object Storage** (S3/MinIO) — arquivos de vídeo e thumbnails *(planejado — Fase 03)*.
-- **Message Queue** — fila de processamento de vídeos *(planejado — Fase 03)*.
+- **Video Worker** (FFmpeg) — consome jobs da fila e processa vídeos (metadados + thumbnail).
+- **Object Storage** (S3-compatible / Silo) — arquivos de vídeo e thumbnails.
+- **Message Queue** (Redis + BullMQ) — fila de processamento de vídeos.
 
 O diagrama de arquitetura completo (C4) está em `docs/diagrams/software-arch.mermaid`.
 
-## 🚀 Como rodar
+## 🚀 Como iniciar o projeto
 
-Os dois subprojetos têm stacks Docker **separadas**. Suba primeiro o backend, rode as migrations e depois o frontend.
+Os dois subprojetos têm stacks Docker **separadas**. Suba primeiro o backend (e a API), depois o frontend.
 
-### 1. Backend (NestJS + PostgreSQL + Mailpit)
+### Pré-requisitos
+
+- Docker Desktop em execução
+- Portas livres: `3000`, `3001`, `5432`, `6379`, `8025`, `9000`, `9001`
+
+### 1. Backend (NestJS + PostgreSQL + Mailpit + Storage + Redis + Worker)
 
 ```bash
 cd nestjs-project
 
-# Sobe API, banco e Mailpit
+# Sobe a infraestrutura (db, mailpit, storage, redis, nestjs-api, video-worker)
 docker compose up -d
+
+# Confirme que os serviços estão healthy/running
+docker compose ps
 
 # Instala dependências (apenas na primeira vez)
 docker compose exec nestjs-api npm install
@@ -69,8 +77,17 @@ docker compose exec nestjs-api npm install
 # Cria o schema do banco (obrigatório — synchronize está desabilitado)
 docker compose exec nestjs-api npm run migration:run
 
-# Sobe o servidor de desenvolvimento em watch mode
-docker compose exec -d nestjs-api npm run start:dev
+# Sobe o servidor da API em watch mode (deixe rodando neste terminal)
+docker compose exec nestjs-api npm run start:dev
+```
+
+O container `video-worker` já sobe consumindo a fila — não é preciso iniciar nada extra para ele.
+
+Verifique se a API respondeu:
+
+```bash
+curl http://localhost:3000
+# Hello World!
 ```
 
 Serviços disponíveis:
@@ -79,26 +96,43 @@ Serviços disponíveis:
 |---------|-------------|
 | API NestJS | http://localhost:3000 |
 | PostgreSQL | `localhost:5432` (db/user/senha: `streamtube`) |
+| Redis | `localhost:6379` |
 | Mailpit (UI de e-mails) | http://localhost:8025 |
+| Object Storage (S3 API) | http://localhost:9000 |
+| Object Storage (console) | http://localhost:9001 (`streamtube` / `streamtube`) |
 | Swagger (opcional) | http://localhost:3000/api/docs — habilite com `SWAGGER_ENABLED=true` |
 
+> Documentação completa dos endpoints da API (com `curl` de exemplo): [`docs/api-endpoints.md`](./docs/api-endpoints.md).  
+> Runbook ponta a ponta de upload de vídeo: [`docs/phases/phase-03-videos/video-upload-runbook.md`](./docs/phases/phase-03-videos/video-upload-runbook.md).
+
 ### 2. Frontend (Next.js)
+
+Em **outro terminal**:
 
 ```bash
 cd next-frontend
 
-# Garanta que o .env.local existe (veja .env.example)
+# Garanta que o .env.local existe (copie de .env.example se necessário)
 # API_URL aponta para o backend; SESSION_PASSWORD protege a sessão (iron-session)
 
 docker compose up -d
 docker compose exec next-frontend npm install        # apenas na primeira vez
-docker compose exec -d next-frontend npm run dev
+docker compose exec next-frontend npm run dev
 ```
 
-A aplicação ficará disponível em **http://localhost:3001**.
+A aplicação fica em **http://localhost:3001**.
 
-> As stacks são separadas, então o frontend acessa o backend via `host.docker.internal:3000` (configurado em `next-frontend/.env.local` e no `extra_hosts` do compose).
+> As stacks são separadas: o frontend acessa o backend via `host.docker.internal:3000` (configurado em `next-frontend/.env.local` e no `extra_hosts` do compose).
 
+### Parar os serviços
+
+```bash
+# backend
+cd nestjs-project && docker compose down
+
+# frontend
+cd next-frontend && docker compose down
+```
 ## 🧪 Testes
 
 ### Backend (Jest)
@@ -124,25 +158,11 @@ Sufixos: `*.test.ts(x)` (unitário), `*.integration.test.ts(x)` (Route Handlers 
 
 ## ✅ Funcionalidades implementadas
 
-**Fase 01 — Configuração base** e **Fase 02 — Autenticação** estão concluídas (backend + frontend).
+**Fase 01 — Configuração base**, **Fase 02 — Autenticação** (backend + frontend) e **Fase 03 — Upload/processamento de vídeos** (backend) estão concluídas.
 
 ### Autenticação (Fase 02)
 
 Fluxo completo de **cadastro → confirmação por e-mail → login → recuperação de senha**, com canal criado automaticamente para cada usuário (a partir do prefixo do e-mail).
-
-Endpoints da API (`nestjs-project`):
-
-| Método & Rota | Descrição |
-|---------------|-----------|
-| `POST /auth/register` | Cadastro de usuário (cria usuário + canal) |
-| `GET /auth/confirm-email?token=` | Confirmação de conta via link do e-mail |
-| `POST /auth/resend-confirmation` | Reenvio do e-mail de confirmação |
-| `POST /auth/login` | Login (retorna access + refresh token) |
-| `POST /auth/refresh` | Rotação de refresh token (com family + grace period) |
-| `POST /auth/logout` | Revoga os refresh tokens da sessão |
-| `POST /auth/forgot-password` | Solicita e-mail de recuperação de senha |
-| `POST /auth/reset-password` | Redefine a senha via token |
-| `GET /auth/me` | Dados do usuário autenticado (protegido por JWT) |
 
 Telas e Route Handlers BFF (`next-frontend`):
 
@@ -151,16 +171,23 @@ Telas e Route Handlers BFF (`next-frontend`):
 
 Segurança: senhas com **Argon2**, **JWT** com `JwtAuthGuard` global (opt-out via `@Public()`), **rotação de refresh token** com detecção de reuso, **rate limiting** (`ThrottlerGuard`) nos endpoints de auth, e sessão no navegador via **iron-session** (cookies HTTP-only).
 
+### Vídeos (Fase 03 — backend)
+
+Upload multipart direto ao object storage (URLs pré-assinadas), finalização com ledger de partes, processamento assíncrono via worker (FFmpeg) e URL de playback/download pré-assinada.
+
+Lista completa de endpoints (auth + vídeos) com `curl` de exemplo: [`docs/api-endpoints.md`](./docs/api-endpoints.md).
 ## 🛠️ Estrutura do Projeto
 
 ```
 green-field-ia-project/
 ├── docs/
 │   ├── project-plan.md                  # Planejamento geral do projeto
+│   ├── api-endpoints.md                 # Endpoints da API + exemplos curl
 │   ├── phases/                          # Planos e implementação por fase
 │   │   ├── phase-01-configuracao-base/
 │   │   ├── phase-02-auth/               # Auth (backend)
-│   │   └── phase-02-auth-frontend/      # Auth (frontend)
+│   │   ├── phase-02-auth-frontend/      # Auth (frontend)
+│   │   └── phase-03-videos/             # Upload e processamento de vídeos
 │   └── diagrams/
 │       └── software-arch.mermaid        # Diagrama de arquitetura (C4)
 ├── nestjs-project/                      # Backend API (NestJS 11)
@@ -168,12 +195,14 @@ green-field-ia-project/
 │   │   ├── auth/                        # Cadastro, login, JWT, refresh, reset de senha
 │   │   ├── users/                       # Entidade e serviço de usuários
 │   │   ├── channels/                    # Canal 1:1 por usuário (nickname do e-mail)
+│   │   ├── videos/                      # Upload multipart, status e playback
+│   │   ├── storage/                     # Cliente S3-compatible
 │   │   ├── mail/                        # Envio de e-mails (templates Handlebars)
 │   │   ├── common/                      # Filtros, pipes e exceptions de domínio
 │   │   ├── config/                      # Configs namespaced (Joi)
 │   │   └── database/                    # data-source, migrations e seeds
 │   ├── test/                            # Testes e2e
-│   ├── compose.yaml                     # Docker Compose (API + PostgreSQL + Mailpit)
+│   ├── compose.yaml                     # Docker Compose (API + DB + Mailpit + Storage + Redis + Worker)
 │   └── Dockerfile.dev
 ├── next-frontend/                       # Frontend (Next.js 16, App Router)
 │   ├── app/                             # Rotas, layouts, páginas e Route Handlers BFF
@@ -195,7 +224,7 @@ green-field-ia-project/
 |------|-----------|--------|
 | **01** | Configuração Base do Projeto | ✅ Concluída |
 | **02** | Cadastro, Login e Gerenciamento de Conta | ✅ Concluída |
-| **03** | Upload e Processamento de Vídeos | ⏳ Planejada |
+| **03** | Upload e Processamento de Vídeos | ✅ Concluída (backend) |
 | **04** | Gerenciamento de Vídeos e Canal | ⏳ Planejada |
 | **05** | Página de Visualização do Vídeo | ⏳ Planejada |
 | **06** | Interações Sociais (Likes, Comentários, Inscrições) | ⏳ Planejada |
@@ -208,8 +237,10 @@ Detalhes completos em `docs/project-plan.md`.
 | Camada | Tecnologia |
 |--------|------------|
 | Frontend | Next.js 16, React 19, TypeScript, Tailwind CSS 4, shadcn/ui, React Hook Form + Zod, iron-session, openapi-fetch |
-| Backend | NestJS 11, TypeScript, TypeORM, JWT, Argon2, Mailer (Handlebars) |
+| Backend | NestJS 11, TypeScript, TypeORM, JWT, Argon2, Mailer (Handlebars), BullMQ |
 | Banco de Dados | PostgreSQL 17 |
+| Object Storage | S3-compatible (Silo/MinIO) |
+| Fila | Redis + BullMQ |
 | E-mail (dev) | Mailpit |
 | Containerização | Docker, Docker Compose |
 | Testes | Jest, Supertest (backend); Vitest, MSW, Playwright (frontend) |

@@ -13,5 +13,6 @@
   },
   "enabledPlugins": {
     "figma@claude-plugins-official": true
-  }
+  },
+  "enabledMcpjsonServers": ["postgres", "context7"]
 }

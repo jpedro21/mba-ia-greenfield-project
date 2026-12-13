@@ -1,17 +1,103 @@
+# Shared application environment (dev defaults).
+#
+# Interpolated from `nestjs-project/.env` when present, so a local .env still
+# overrides every value below — the defaults only exist so the stack runs
+# self-contained. Hosts are always the Compose service name (never localhost).
+x-app-env: &app-env
+  NODE_ENV: ${NODE_ENV:-development}
+  PORT: ${PORT:-3000}
+  APP_URL: ${APP_URL:-http://localhost:3000}
+  DB_HOST: ${DB_HOST:-db}
+  DB_PORT: ${DB_PORT:-5432}
+  DB_USERNAME: ${DB_USERNAME:-streamtube}
+  DB_PASSWORD: ${DB_PASSWORD:-streamtube}
+  DB_NAME: ${DB_NAME:-streamtube}
+  JWT_SECRET: ${JWT_SECRET:-dev-only-jwt-secret-change-me}
+  JWT_REFRESH_SECRET: ${JWT_REFRESH_SECRET:-dev-only-jwt-refresh-secret-change-me}
+  MAIL_HOST: ${MAIL_HOST:-mailpit}
+  MAIL_PORT: ${MAIL_PORT:-1025}
+  MAIL_FROM: ${MAIL_FROM:-noreply@streamtube.com}
+  # S3-compatible object storage (TD-02): internal endpoint for object
+  # operations inside the Compose network, public endpoint for presigned URLs
+  # handed to the browser.
+  S3_ENDPOINT_INTERNAL: ${S3_ENDPOINT_INTERNAL:-http://storage:9000}
+  S3_ENDPOINT_PUBLIC: ${S3_ENDPOINT_PUBLIC:-http://localhost:9000}
+  S3_ACCESS_KEY: ${S3_ACCESS_KEY:-streamtube}
+  S3_SECRET_KEY: ${S3_SECRET_KEY:-streamtube}
+  S3_BUCKET: ${S3_BUCKET:-streamtube-videos}
+  S3_REGION: ${S3_REGION:-us-east-1}
+  S3_FORCE_PATH_STYLE: ${S3_FORCE_PATH_STYLE:-true}
+  # Queue backing store (TD-03): BullMQ on Redis, reached as `redis`.
+  REDIS_HOST: ${REDIS_HOST:-redis}
+  REDIS_PORT: ${REDIS_PORT:-6379}
+
 services:
   nestjs-api:
-    build: 
+    build:
       context: .
       dockerfile: Dockerfile.dev
+      target: api
     ports:
       - 3000:3000
     volumes:
       - .:/home/node/app
+    environment: *app-env
     depends_on:
       db:
         condition: service_healthy
       mailpit:
         condition: service_started
+      storage:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # Dedicated video-processing worker (TD-07): no exposed port, restricted
+  # entrypoint over the same source tree and the same environment.
+  video-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile.dev
+      target: worker
+    volumes:
+      - .:/home/node/app
+    environment: *app-env
+    depends_on:
+      db:
+        condition: service_healthy
+      storage:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  # S3-compatible object storage (TD-01): pgsty/silo, the maintained MinIO fork.
+  storage:
+    image: pgsty/silo:latest
+    command: server /data --console-address ":9001"
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    environment:
+      - MINIO_ROOT_USER=streamtube
+      - MINIO_ROOT_PASSWORD=streamtube
+    volumes:
+      - storage-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://localhost:9000/minio/health/live || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 5s
+
+  redis:
+    image: redis:8-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
 
   db:
     image: postgres:17
@@ -33,4 +119,5 @@ services:
       - "1025:1025"
       - "8025:8025"
 
-
+volumes:
+  storage-data:
