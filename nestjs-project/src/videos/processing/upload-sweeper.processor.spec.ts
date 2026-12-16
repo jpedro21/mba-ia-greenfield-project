@@ -1,5 +1,5 @@
 import { FindOperator } from 'typeorm';
-import type { Repository } from 'typeorm';
+import type { FindManyOptions, Repository } from 'typeorm';
 import type { DataSource } from 'typeorm';
 import { StorageUnavailableException } from '../../storage/storage.exceptions';
 import type { StorageService } from '../../storage/storage.service';
@@ -13,19 +13,42 @@ const SESSION_ID = 'session-expired-1';
 const SOURCE_KEY = 'videos/channel-1/publicId1/source.mp4';
 const UPLOAD_ID = 'multipart-upload-id';
 
+type EntityCtor = typeof UploadSession | typeof Video;
+type UpdateArgs = [
+  entity: EntityCtor,
+  criteria: Record<string, unknown>,
+  values: Record<string, unknown>,
+];
+type TransactionUpdate = jest.MockedFunction<
+  (...args: UpdateArgs) => Promise<void>
+>;
+
 interface Mocks {
-  manager: { update: jest.Mock };
-  dataSource: { transaction: jest.Mock };
-  storageService: { abortMultipartUpload: jest.Mock };
-  sessionRepository: { find: jest.Mock };
+  manager: { update: TransactionUpdate };
+  dataSource: {
+    transaction: jest.MockedFunction<
+      (callback: (manager: { update: TransactionUpdate }) => unknown) => unknown
+    >;
+  };
+  storageService: {
+    abortMultipartUpload: jest.MockedFunction<
+      (key: string, uploadId: string) => Promise<void>
+    >;
+  };
+  sessionRepository: {
+    find: jest.MockedFunction<
+      (options?: FindManyOptions<UploadSession>) => Promise<UploadSession[]>
+    >;
+  };
 }
 
 function buildMocks(): Mocks {
   return {
     manager: { update: jest.fn().mockResolvedValue(undefined) },
     dataSource: {
-      transaction: jest.fn((callback: (manager: unknown) => unknown) =>
-        callback({ update: jest.fn().mockResolvedValue(undefined) }),
+      transaction: jest.fn(
+        (callback: (manager: { update: TransactionUpdate }) => unknown) =>
+          callback({ update: jest.fn().mockResolvedValue(undefined) }),
       ),
     },
     storageService: {
@@ -60,13 +83,13 @@ function expiredSession(): UploadSession {
 describe('UploadSweeper (unit)', () => {
   let mocks: Mocks;
   let sweeper: UploadSweeper;
-  let transactionUpdate: jest.Mock;
+  let transactionUpdate: TransactionUpdate;
 
   beforeEach(() => {
     mocks = buildMocks();
     transactionUpdate = jest.fn().mockResolvedValue(undefined);
     mocks.dataSource.transaction.mockImplementation(
-      (callback: (manager: unknown) => unknown) =>
+      (callback: (manager: { update: TransactionUpdate }) => unknown) =>
         callback({ update: transactionUpdate }),
     );
     sweeper = createSweeper(mocks);
@@ -75,12 +98,14 @@ describe('UploadSweeper (unit)', () => {
   it('selects only uploading sessions whose deadline has passed', async () => {
     await sweeper.sweep();
 
-    const criteria = mocks.sessionRepository.find.mock.calls[0][0] as {
-      where: { status: UploadSessionStatus; expires_at: unknown };
-    };
+    const criteria = mocks.sessionRepository.find.mock.calls[0][0];
 
-    expect(criteria.where.status).toBe(UploadSessionStatus.Uploading);
-    expect(criteria.where.expires_at).toBeInstanceOf(FindOperator);
+    expect(criteria?.where).toMatchObject({
+      status: UploadSessionStatus.Uploading,
+    });
+    expect(
+      (criteria?.where as { expires_at: unknown } | undefined)?.expires_at,
+    ).toBeInstanceOf(FindOperator);
   });
 
   it('aborts the multipart upload, expires the session and fails the abandoned draft', async () => {

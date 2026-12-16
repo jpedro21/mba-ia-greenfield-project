@@ -4,12 +4,14 @@ import { BinaryExecutionError, runBinary } from './binary-runner.util';
 import { ThumbnailService } from './thumbnail.service';
 
 jest.mock('./binary-runner.util', () => {
-  const actual = jest.requireActual('./binary-runner.util');
+  const actual = jest.requireActual<typeof import('./binary-runner.util')>(
+    './binary-runner.util',
+  );
 
   return { ...actual, runBinary: jest.fn() };
 });
 
-const mockRunBinary = runBinary as unknown as jest.Mock;
+const mockRunBinary = runBinary as jest.MockedFunction<typeof runBinary>;
 
 const CHANNEL_ID = 'aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa';
 const PUBLIC_ID = 'aB3xY7pQr9Zk';
@@ -19,8 +21,12 @@ const THUMBNAIL_KEY = `videos/${CHANNEL_ID}/${PUBLIC_ID}/thumbnail.jpg`;
 const JPEG_FRAME = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
 
 interface StorageMock {
-  buildThumbnailKey: jest.Mock;
-  putObject: jest.Mock;
+  buildThumbnailKey: jest.MockedFunction<
+    (channelId: string, publicId: string) => string
+  >;
+  putObject: jest.MockedFunction<
+    (key: string, body: Buffer, contentType: string) => Promise<void>
+  >;
 }
 
 describe('ThumbnailService (unit)', () => {
@@ -69,7 +75,7 @@ describe('ThumbnailService (unit)', () => {
       'image/jpeg',
     );
 
-    const storedFrame = storageService.putObject.mock.calls[0][1] as Buffer;
+    const storedFrame = storageService.putObject.mock.calls[0][1];
 
     expect(storedFrame.subarray(0, 3)).toEqual(JPEG_FRAME.subarray(0, 3));
   });

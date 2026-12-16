@@ -27,13 +27,41 @@ const METADATA = {
   audio_codec: 'aac',
 };
 
+type VideoUpdatePartial = Partial<Video> & { processed_at?: Date };
+
 interface Mocks {
-  videoRepository: { findOne: jest.Mock; update: jest.Mock };
-  sourceFetcher: { fetchToTempFile: jest.Mock };
-  ffprobeService: { extractMetadata: jest.Mock };
-  thumbnailService: { generateThumbnail: jest.Mock };
-  uploadSweeper: { sweep: jest.Mock };
-  cleanup: jest.Mock;
+  videoRepository: {
+    findOne: jest.MockedFunction<(options: object) => Promise<Video | null>>;
+    update: jest.MockedFunction<
+      (criteria: { id: string }, partial: VideoUpdatePartial) => Promise<void>
+    >;
+  };
+  sourceFetcher: {
+    fetchToTempFile: jest.MockedFunction<
+      (
+        sourceKey: string,
+      ) => Promise<{ path: string; cleanup: () => Promise<void> }>
+    >;
+  };
+  ffprobeService: {
+    extractMetadata: jest.MockedFunction<
+      (path: string) => Promise<typeof METADATA>
+    >;
+  };
+  thumbnailService: {
+    generateThumbnail: jest.MockedFunction<
+      (
+        sourcePath: string,
+        channelId: string,
+        publicId: string,
+        seekSeconds?: number,
+      ) => Promise<string>
+    >;
+  };
+  uploadSweeper: {
+    sweep: jest.MockedFunction<() => Promise<{ expiredSessions: number }>>;
+  };
+  cleanup: jest.MockedFunction<() => Promise<void>>;
 }
 
 function buildMocks(): Mocks {
@@ -163,9 +191,7 @@ describe('VideoProcessor (unit)', () => {
       }),
     );
 
-    const update = mocks.videoRepository.update.mock.calls[0][1] as {
-      processed_at: Date;
-    };
+    const update = mocks.videoRepository.update.mock.calls[0][1];
 
     expect(update.processed_at).toBeInstanceOf(Date);
   });

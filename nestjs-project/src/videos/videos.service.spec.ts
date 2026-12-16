@@ -3,6 +3,7 @@ import type { Queue } from 'bullmq';
 import { ChannelsService } from '../channels/channels.service';
 import type { Channel } from '../channels/entities/channel.entity';
 import { VIDEO_PROCESSING_JOB } from '../queue/queue.constants';
+import type { VideoProcessingJobData } from '../queue/queue.types';
 import { StorageService } from '../storage/storage.service';
 import { StorageUnavailableException } from '../storage/storage.exceptions';
 import { UploadPart, UploadPartStatus } from './upload-part.entity';
@@ -69,27 +70,116 @@ function createSession(overrides: Partial<UploadSession> = {}): UploadSession {
   } as UploadSession;
 }
 
+/** Fields written through the transactional `manager.save` in draft creation. */
+type ManagerSaveArg = {
+  id?: string;
+  public_id?: string;
+  channel_id?: string;
+  original_filename?: string;
+  source_key?: string;
+  status?: VideoStatus | UploadSessionStatus;
+  size_bytes?: number;
+  upload_id?: string;
+  object_key?: string;
+  part_size?: number;
+  expires_at?: Date;
+  video_id?: string;
+};
+
+type PartReservation = {
+  upload_session_id?: string;
+  part_number: number;
+  status: UploadPartStatus;
+  size_bytes?: number | null;
+};
+
+type ListedPart = {
+  partNumber: number;
+  etag: string;
+  sizeBytes: number;
+};
+
+type SignedUrl = { url: string; expiresAt: Date };
+
 interface MockManager {
-  create: jest.Mock;
-  save: jest.Mock;
-  update: jest.Mock;
+  create: jest.MockedFunction<(entity: unknown, values: object) => object>;
+  save: jest.MockedFunction<
+    (values: ManagerSaveArg) => Promise<ManagerSaveArg & { id: string }>
+  >;
+  update: jest.MockedFunction<
+    (entity: unknown, criteria: object, partial: object) => Promise<void>
+  >;
 }
 
 interface Mocks {
   manager: MockManager;
-  dataSource: { transaction: jest.Mock };
-  storage: Record<string, jest.Mock>;
-  channels: { findByUserId: jest.Mock };
-  videoRepository: Record<string, jest.Mock>;
-  sessionRepository: Record<string, jest.Mock>;
-  partRepository: Record<string, jest.Mock>;
-  queue: { add: jest.Mock };
+  dataSource: {
+    transaction: jest.MockedFunction<
+      (callback: (m: MockManager) => unknown) => unknown
+    >;
+  };
+  storage: {
+    buildSourceKey: jest.MockedFunction<
+      (channelId: string, publicId: string, filename: string) => string
+    >;
+    createMultipartUpload: jest.MockedFunction<
+      (key: string, contentType?: string) => Promise<string>
+    >;
+    listParts: jest.MockedFunction<
+      (key: string, uploadId: string) => Promise<ListedPart[]>
+    >;
+    completeMultipartUpload: jest.MockedFunction<
+      (
+        key: string,
+        uploadId: string,
+        parts: { partNumber: number; etag: string }[],
+      ) => Promise<void>
+    >;
+    signUploadPart: jest.MockedFunction<
+      (key: string, uploadId: string, partNumber: number) => Promise<SignedUrl>
+    >;
+    signGetObject: jest.MockedFunction<
+      (key: string, disposition: string) => Promise<SignedUrl>
+    >;
+    headObject: jest.MockedFunction<
+      (key: string) => Promise<{ sizeBytes: number } | null>
+    >;
+  };
+  channels: {
+    findByUserId: jest.MockedFunction<
+      (userId: string) => Promise<Channel | null>
+    >;
+  };
+  videoRepository: {
+    findOne: jest.MockedFunction<(options: object) => Promise<Video | null>>;
+    exists: jest.MockedFunction<(options: object) => Promise<boolean>>;
+  };
+  sessionRepository: {
+    findOne: jest.MockedFunction<
+      (options: object) => Promise<UploadSession | null>
+    >;
+  };
+  partRepository: {
+    find: jest.MockedFunction<(options: object) => Promise<PartReservation[]>>;
+    create: jest.MockedFunction<(values: PartReservation) => PartReservation>;
+    save: jest.MockedFunction<
+      (rows: PartReservation[]) => Promise<PartReservation[]>
+    >;
+    update: jest.MockedFunction<
+      (criteria: object, partial: object) => Promise<void>
+    >;
+  };
+  queue: {
+    add: jest.MockedFunction<
+      (name: string, data: VideoProcessingJobData) => Promise<{ id: string }>
+    >;
+  };
 }
 
 function buildMocks(): Mocks {
   const manager: MockManager = {
     create: jest.fn((_entity: unknown, values: object) => values),
-    save: jest.fn((values: { id?: string }) =>
+    save: jest.fn((values: ManagerSaveArg) =>
       Promise.resolve({ id: VIDEO_ID, ...values }),
     ),
     update: jest.fn().mockResolvedValue(undefined),
@@ -134,8 +224,8 @@ function buildMocks(): Mocks {
     },
     partRepository: {
       find: jest.fn().mockResolvedValue([]),
-      create: jest.fn((values: object) => values),
-      save: jest.fn((rows: object[]) => Promise.resolve(rows)),
+      create: jest.fn((values: PartReservation) => values),
+      save: jest.fn((rows: PartReservation[]) => Promise.resolve(rows)),
       update: jest.fn().mockResolvedValue(undefined),
     },
     queue: { add: jest.fn().mockResolvedValue({ id: 'job-1' }) },
@@ -150,7 +240,7 @@ function createService(mocks: Mocks): VideosService {
     mocks.videoRepository as unknown as Repository<Video>,
     mocks.sessionRepository as unknown as Repository<UploadSession>,
     mocks.partRepository as unknown as Repository<UploadPart>,
-    mocks.queue as unknown as Queue,
+    mocks.queue as unknown as Queue<VideoProcessingJobData>,
   );
 }
 
@@ -236,22 +326,22 @@ describe('VideosService (unit)', () => {
         public_id: result.public_id,
         channel_id: CHANNEL_ID,
         original_filename: 'clip.mp4',
-        // The key embeds the freshly generated public id, which is random.
-        source_key: expect.stringContaining(result.public_id),
         status: VideoStatus.Draft,
         size_bytes: dto.size_bytes,
       });
+      // The key embeds the freshly generated public id, which is random.
+      expect(savedVideo.source_key).toContain(result.public_id);
 
       const savedSession = mocks.manager.save.mock.calls[1][0];
       expect(savedSession).toMatchObject({
         upload_id: UPLOAD_ID,
-        object_key: expect.stringContaining(result.public_id),
         part_size: PART_SIZE_BYTES,
         status: UploadSessionStatus.Uploading,
       });
+      expect(savedSession.object_key).toContain(result.public_id);
       expect(savedSession.expires_at).toBeInstanceOf(Date);
 
-      expect(result.expires_at).toBe(savedSession.expires_at.toISOString());
+      expect(result.expires_at).toBe(savedSession.expires_at?.toISOString());
       expect(result.upload_id).toBe(UPLOAD_ID);
       expect(result.part_size).toBe(PART_SIZE_BYTES);
     });
